@@ -391,6 +391,17 @@ function ledgerBalance(db: Db, materialId: string, batchNo?: string) {
   return rows.reduce((sum, r) => (r.direction === "in" ? sum.plus(r.base_qty) : sum.minus(r.base_qty)), new Decimal(0));
 }
 
+function materialJsonSummary(db: Db, jsonText: unknown) {
+  let items: Row[] = [];
+  try { items = JSON.parse(String(jsonText ?? "[]")); } catch { items = []; }
+  return items.map((item) => {
+    const material = db.prepare("SELECT name FROM materials WHERE id=?").get(item.material_id) as { name: string } | undefined;
+    const unit = db.prepare("SELECT name, symbol FROM units WHERE id=?").get(item.unit_id) as { name: string; symbol: string } | undefined;
+    const typeText = item.output_type ? `${item.output_type} ` : "";
+    return `${typeText}${material?.name ?? item.material_id ?? "-"} ${item.qty ?? 0} ${unit?.name ?? unit?.symbol ?? item.unit_id ?? ""}`.trim();
+  }).join("；");
+}
+
 function recalcPurchase(db: Db, orderId: string) {
   const itemTotal = (db.prepare("SELECT COALESCE(SUM(CAST(amount AS REAL)),0) AS v FROM purchase_items WHERE order_id=?").get(orderId) as { v: number }).v;
   const ordered = (db.prepare("SELECT COALESCE(SUM(CAST(base_qty AS REAL)),0) AS v FROM purchase_items WHERE order_id=?").get(orderId) as { v: number }).v;
@@ -977,7 +988,18 @@ function buildApp(db = openDb()) {
     });
     try { res.status(201).json(tx()); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
-  app.get("/api/production-tasks", requireAuth, (_req, res) => res.json(db.prepare("SELECT pt.*, m.name AS product_name, u.symbol AS unit FROM production_tasks pt JOIN materials m ON m.id=pt.product_id JOIN units u ON u.id=pt.unit_id ORDER BY pt.created_at DESC").all()));
+  app.get("/api/production-tasks", requireAuth, (_req, res) => {
+    const rows = db.prepare("SELECT pt.*, m.name AS product_name, u.symbol AS unit FROM production_tasks pt JOIN materials m ON m.id=pt.product_id JOIN units u ON u.id=pt.unit_id ORDER BY pt.created_at DESC").all() as Row[];
+    res.json(rows.map((row) => {
+      const produced = (db.prepare("SELECT COALESCE(SUM(CAST(l.qty AS REAL)),0) AS v FROM production_batches pb JOIN inventory_ledger l ON l.source_type='production_batch' AND l.source_id=pb.id AND l.direction='in' AND l.voided=0 WHERE pb.voided=0 AND pb.task_id=? AND l.material_id=?").get(row.id, row.product_id) as { v: number }).v;
+      return {
+        ...row,
+        planned_input_summary: materialJsonSummary(db, row.planned_inputs_json),
+        produced_qty: produced,
+        remaining_production_qty: Math.max(0, Number(row.plan_qty ?? 0) - produced)
+      };
+    }));
+  });
   app.put("/api/production-tasks/:id", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       const task = db.prepare("SELECT sales_order_id FROM production_tasks WHERE id=? AND status!='已取消'").get(req.params.id) as { sales_order_id?: string } | undefined;
@@ -1005,7 +1027,14 @@ function buildApp(db = openDb()) {
     });
     try { tx(); audit(db, actor(req), "void", "production_task", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
-  app.get("/api/production-batches", requireAuth, (_req, res) => res.json(db.prepare("SELECT pb.id, pb.task_id, pt.task_no, pb.batch_no, pb.production_date, pb.inputs_json, pb.outputs_json, pb.loss_note, pb.created_at FROM production_batches pb JOIN production_tasks pt ON pt.id=pb.task_id WHERE pb.voided=0 ORDER BY pb.created_at DESC").all()));
+  app.get("/api/production-batches", requireAuth, (_req, res) => {
+    const rows = db.prepare("SELECT pb.id, pb.task_id, pt.task_no, pb.batch_no, pb.production_date, pb.inputs_json, pb.outputs_json, pb.loss_note, pb.created_at FROM production_batches pb JOIN production_tasks pt ON pt.id=pb.task_id WHERE pb.voided=0 ORDER BY pb.created_at DESC").all() as Row[];
+    res.json(rows.map((row) => ({
+      ...row,
+      input_summary: materialJsonSummary(db, row.inputs_json),
+      output_summary: materialJsonSummary(db, row.outputs_json)
+    })));
+  });
   app.post("/api/production-batches", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       const batchId = id("pb");

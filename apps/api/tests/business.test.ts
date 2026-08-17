@@ -314,6 +314,28 @@ describe("富渔达核心业务闭环", () => {
     expect(sale.production_status).toBe("未安排");
   });
 
+  it("生产计划和生产批次列表返回中文可读的原料、投入产出和待生产摘要", async () => {
+    const { buildApp } = await import("../src/server.js");
+    const app = buildApp();
+    const agent = request.agent(app);
+    await agent.post("/api/auth/login").send({ username: "admin", password: "test-password" }).expect(200);
+    const boot = (await agent.get("/api/bootstrap").expect(200)).body;
+    const raw = boot.materials.find((m: any) => m.category_name === "原材料");
+    const product = boot.materials.find((m: any) => m.category_name === "成品");
+    const liter = boot.units.find((u: any) => u.symbol === "L");
+    await agent.post("/api/goods-receipts").send({ material_id: raw.id, batch_no: "TEST-SUMMARY-RAW", qty: "500", unit_id: raw.base_unit_id, receipt_date: "2026-08-17", source_type: "期初/补录" }).expect(201);
+    const task = (await agent.post("/api/production-tasks").send({ production_type: "库存备货", product_id: product.id, plan_qty: "100", unit_id: liter.id, plan_date: "2026-08-17", planned_inputs: [{ material_id: raw.id, qty: "200", unit_id: raw.base_unit_id }] }).expect(201)).body;
+    await agent.post("/api/production-batches").send({ task_id: task.id, production_date: "2026-08-17", inputs: [{ material_id: raw.id, qty: "50", unit_id: raw.base_unit_id }], outputs: [{ material_id: product.id, qty: "25", unit_id: liter.id, output_type: "成品" }] }).expect(201);
+    const taskRow = (await agent.get("/api/production-tasks").expect(200)).body.find((row: any) => row.id === task.id);
+    expect(taskRow.planned_input_summary).toContain("油菜籽 200");
+    expect(taskRow.produced_qty).toBe(25);
+    expect(taskRow.remaining_production_qty).toBe(75);
+    const batchRow = (await agent.get("/api/production-batches").expect(200)).body.find((row: any) => row.task_id === task.id);
+    expect(batchRow.input_summary).toContain("油菜籽 50");
+    expect(batchRow.output_summary).toContain("成品");
+    expect(batchRow.output_summary).toContain("菜籽油 25");
+  });
+
   it("生产批次可编辑并作废，原料出库与成品入库流水同步回滚", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
