@@ -1,0 +1,14 @@
+services:
+  app:
+    build: .
+    ports:
+      - "4100:4100"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4100/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
