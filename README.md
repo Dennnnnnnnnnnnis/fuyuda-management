@@ -35,6 +35,8 @@
 
 如果 Render 使用旧缓存后出现 `better-sqlite3` 的 Node 版本不匹配错误，重新部署时选择清理构建缓存，或确认构建命令包含 `npm rebuild better-sqlite3`。项目已在 `postinstall` 和 `prestart` 中增加兜底重编译。
 
+后续推送版本默认只更新代码、界面和静态资源，不提交或覆盖用户数据。生产数据保存在 Render 持久磁盘 `/var/data/fuyuda.sqlite`，不在 Git 仓库内；上线新版本前不要运行 `npm run reset:demo-data`，也不要把 `DATABASE_URL` 改到临时构建目录。
+
 ## 初始账号
 
 账号名由 `ADMIN_USERNAME` 配置，默认 `admin`。初始密码必须通过 `ADMIN_INITIAL_PASSWORD` 配置，不在代码或文档中写入真实密码。首次种子初始化会对密码加盐哈希保存。
