@@ -781,18 +781,33 @@ function buildApp(db = openDb()) {
     (SELECT pi.unit_id FROM purchase_items pi WHERE pi.order_id=po.id ORDER BY pi.id LIMIT 1) AS unit_id,
     (SELECT u.symbol FROM purchase_items pi JOIN units u ON u.id=pi.unit_id WHERE pi.order_id=po.id ORDER BY pi.id LIMIT 1) AS unit,
     (SELECT CAST(pi.qty AS REAL) FROM purchase_items pi WHERE pi.order_id=po.id ORDER BY pi.id LIMIT 1) AS order_qty,
+    (SELECT CAST(pi.price AS REAL) FROM purchase_items pi WHERE pi.order_id=po.id ORDER BY pi.id LIMIT 1) AS price,
     (SELECT COALESCE(SUM(CAST(gr.qty AS REAL)),0) FROM goods_receipts gr WHERE gr.purchase_order_id=po.id AND gr.voided=0) AS arrived_qty,
     (SELECT CAST(pi.qty AS REAL) FROM purchase_items pi WHERE pi.order_id=po.id ORDER BY pi.id LIMIT 1) - (SELECT COALESCE(SUM(CAST(gr.qty AS REAL)),0) FROM goods_receipts gr WHERE gr.purchase_order_id=po.id AND gr.voided=0) AS remaining_qty,
     COALESCE((SELECT SUM(CAST(amount AS REAL)) FROM purchase_payments pp WHERE pp.purchase_order_id=po.id AND pp.voided=0), 0) AS paid_amount,
     CAST(po.total_amount AS REAL) - COALESCE((SELECT SUM(CAST(amount AS REAL)) FROM purchase_payments pp WHERE pp.purchase_order_id=po.id AND pp.voided=0), 0) AS unpaid_amount
     FROM purchase_orders po JOIN partners p ON p.id=po.supplier_id ORDER BY po.created_at DESC`).all()));
   app.put("/api/purchase-orders/:id", requireAuth, (req, res) => {
-    try {
+    const tx = db.transaction(() => {
       const hasPosted = (db.prepare("SELECT (SELECT COUNT(*) FROM goods_receipts WHERE purchase_order_id=? AND voided=0) + (SELECT COUNT(*) FROM purchase_payments WHERE purchase_order_id=? AND voided=0) AS count").get(req.params.id, req.params.id) as { count: number }).count;
       if (hasPosted && "supplier_id" in req.body) throw new Error("已有入库或付款记录，不能修改供应商");
+      if (hasPosted && Array.isArray(req.body.items)) throw new Error("已有入库或付款记录，不能修改采购明细");
       db.prepare("UPDATE purchase_orders SET source_type=?, supplier_id=COALESCE(?,supplier_id), order_date=?, expected_date=?, remark=?, updated_at=? WHERE id=?")
         .run(req.body.source_type, hasPosted ? null : req.body.supplier_id ?? null, req.body.order_date, req.body.expected_date ?? null, req.body.remark ?? null, now(), req.params.id);
+      if (!hasPosted && Array.isArray(req.body.items)) {
+        db.prepare("DELETE FROM purchase_items WHERE order_id=?").run(req.params.id);
+        for (const item of req.body.items) {
+          requirePositive(item.qty, "采购数量");
+          requireNonNegative(item.price, "采购单价");
+          const baseQty = convert(db, item.material_id, item.qty, item.unit_id);
+          db.prepare("INSERT INTO purchase_items VALUES (?,?,?,?,?,?,?,?)").run(id("poi"), req.params.id, item.material_id, String(item.qty), item.unit_id, baseQty, String(item.price), d(item.qty).mul(item.price).toFixed(2));
+        }
+      }
+      recalcPurchase(db, req.params.id);
       audit(db, actor(req), "update", "purchase_order", req.params.id, "success");
+    });
+    try {
+      tx();
       res.json({ ok: true });
     } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
@@ -857,9 +872,10 @@ function buildApp(db = openDb()) {
     const tx = db.transaction(() => {
       const row = db.prepare("SELECT * FROM goods_receipts WHERE id=? AND voided=0").get(req.params.id) as Row | undefined;
       if (!row) throw new Error("入库记录不存在或已作废");
-      const materialId = String(row.material_id);
+      const materialId = String(req.body.material_id ?? row.material_id);
       const unitId = String(req.body.unit_id ?? row.unit_id);
       const qty = String(req.body.qty ?? row.qty);
+      const batchNo = String(req.body.batch_no ?? row.batch_no);
       requirePositive(qty, "入库数量");
       const baseQty = convert(db, materialId, qty, unitId);
       if (row.purchase_order_id) {
@@ -867,10 +883,10 @@ function buildApp(db = openDb()) {
         const arrived = (db.prepare("SELECT COALESCE(SUM(CAST(base_qty AS REAL)),0) AS v FROM goods_receipts WHERE voided=0 AND purchase_order_id=? AND material_id=? AND id!=?").get(row.purchase_order_id, materialId, req.params.id) as { v: number }).v;
         if (d(arrived).plus(baseQty).gt(ordered)) throw new Error("修改后入库数量会超过采购订单数量");
       }
-      const availableAfterRemovingThis = ledgerBalance(db, materialId, String(row.batch_no)).minus(String(row.base_qty));
+      const availableAfterRemovingThis = ledgerBalance(db, String(row.material_id), String(row.batch_no)).minus(String(row.base_qty));
       if (availableAfterRemovingThis.lt(0)) throw new Error("该入库批次已有后续出库，不能修改数量或批次，请先作废后续业务");
-      db.prepare("UPDATE goods_receipts SET qty=?, unit_id=?, base_qty=?, receipt_date=?, remark=? WHERE id=?").run(qty, unitId, baseQty, req.body.receipt_date ?? row.receipt_date, req.body.remark ?? null, req.params.id);
-      db.prepare("UPDATE inventory_ledger SET qty=?, unit_id=?, base_qty=?, flow_date=?, remark=? WHERE source_type='goods_receipt' AND source_id=?").run(qty, unitId, baseQty, req.body.receipt_date ?? row.receipt_date, req.body.remark ?? null, req.params.id);
+      db.prepare("UPDATE goods_receipts SET material_id=?, batch_no=?, qty=?, unit_id=?, base_qty=?, receipt_date=?, source_type=?, remark=? WHERE id=?").run(materialId, batchNo, qty, unitId, baseQty, req.body.receipt_date ?? row.receipt_date, req.body.source_type ?? row.source_type, req.body.remark ?? null, req.params.id);
+      db.prepare("UPDATE inventory_ledger SET material_id=?, batch_no=?, qty=?, unit_id=?, base_qty=?, flow_date=?, flow_type=?, remark=? WHERE source_type='goods_receipt' AND source_id=?").run(materialId, batchNo, qty, unitId, baseQty, req.body.receipt_date ?? row.receipt_date, req.body.source_type ?? row.source_type, req.body.remark ?? null, req.params.id);
       if (row.purchase_order_id) recalcPurchase(db, String(row.purchase_order_id));
     });
     try { tx(); audit(db, actor(req), "update", "goods_receipt", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
@@ -911,12 +927,26 @@ function buildApp(db = openDb()) {
     CAST(so.total_amount AS REAL) - COALESCE((SELECT SUM(CAST(amount AS REAL)) FROM sales_receipts sr WHERE sr.sales_order_id=so.id AND sr.voided=0), 0) AS unreceived_amount
     FROM sales_orders so JOIN partners p ON p.id=so.customer_id ORDER BY so.created_at DESC`).all()));
   app.put("/api/sales-orders/:id", requireAuth, (req, res) => {
-    try {
-      const posted = (db.prepare("SELECT (SELECT COUNT(*) FROM delivery_orders WHERE sales_order_id=? AND voided=0) + (SELECT COUNT(*) FROM sales_receipts WHERE sales_order_id=? AND voided=0) AS count").get(req.params.id, req.params.id) as { count: number }).count;
-      if (posted && "customer_id" in req.body) throw new Error("已有交付或收款记录，不能修改客户");
+    const tx = db.transaction(() => {
+      const linked = (db.prepare("SELECT (SELECT COUNT(*) FROM delivery_orders WHERE sales_order_id=? AND voided=0) + (SELECT COUNT(*) FROM sales_receipts WHERE sales_order_id=? AND voided=0) + (SELECT COUNT(*) FROM production_tasks WHERE sales_order_id=? AND status!='已取消') AS count").get(req.params.id, req.params.id, req.params.id) as { count: number }).count;
+      if (linked && "customer_id" in req.body) throw new Error("已有生产、交付或收款记录，不能修改客户");
+      if (linked && Array.isArray(req.body.items)) throw new Error("已有生产、交付或收款记录，不能修改销售明细");
       db.prepare("UPDATE sales_orders SET customer_id=COALESCE(?,customer_id), order_date=?, expected_date=?, remark=?, updated_at=? WHERE id=?")
-        .run(posted ? null : req.body.customer_id ?? null, req.body.order_date, req.body.expected_date ?? null, req.body.remark ?? null, now(), req.params.id);
+        .run(linked ? null : req.body.customer_id ?? null, req.body.order_date, req.body.expected_date ?? null, req.body.remark ?? null, now(), req.params.id);
+      if (!linked && Array.isArray(req.body.items)) {
+        db.prepare("DELETE FROM sales_items WHERE order_id=?").run(req.params.id);
+        for (const item of req.body.items) {
+          requirePositive(item.qty, "销售数量");
+          requireNonNegative(item.price, "销售单价");
+          const baseQty = convert(db, item.material_id, item.qty, item.unit_id);
+          db.prepare("INSERT INTO sales_items VALUES (?,?,?,?,?,?,?,?)").run(id("soi"), req.params.id, item.material_id, String(item.qty), item.unit_id, baseQty, String(item.price), d(item.qty).mul(item.price).toFixed(2));
+        }
+      }
+      recalcSale(db, req.params.id);
       audit(db, actor(req), "update", "sales_order", req.params.id, "success");
+    });
+    try {
+      tx();
       res.json({ ok: true });
     } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
@@ -975,7 +1005,7 @@ function buildApp(db = openDb()) {
     });
     try { tx(); audit(db, actor(req), "void", "production_task", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
-  app.get("/api/production-batches", requireAuth, (_req, res) => res.json(db.prepare("SELECT pb.id, pb.task_id, pt.task_no, pb.batch_no, pb.production_date, pb.loss_note, pb.created_at FROM production_batches pb JOIN production_tasks pt ON pt.id=pb.task_id WHERE pb.voided=0 ORDER BY pb.created_at DESC").all()));
+  app.get("/api/production-batches", requireAuth, (_req, res) => res.json(db.prepare("SELECT pb.id, pb.task_id, pt.task_no, pb.batch_no, pb.production_date, pb.inputs_json, pb.outputs_json, pb.loss_note, pb.created_at FROM production_batches pb JOIN production_tasks pt ON pt.id=pb.task_id WHERE pb.voided=0 ORDER BY pb.created_at DESC").all()));
   app.post("/api/production-batches", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       const batchId = id("pb");
@@ -1004,12 +1034,43 @@ function buildApp(db = openDb()) {
     try { res.status(201).json(tx()); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
   app.put("/api/production-batches/:id", requireAuth, (req, res) => {
-    try {
-      const row = db.prepare("SELECT id FROM production_batches WHERE id=? AND voided=0").get(req.params.id);
+    const tx = db.transaction(() => {
+      const row = db.prepare("SELECT id, task_id FROM production_batches WHERE id=? AND voided=0").get(req.params.id) as { id: string; task_id: string } | undefined;
       if (!row) throw new Error("生产批次不存在或已作废");
-      db.prepare("UPDATE production_batches SET production_date=?, loss_note=? WHERE id=?").run(req.body.production_date, req.body.loss_note ?? null, req.params.id);
-      db.prepare("UPDATE inventory_ledger SET flow_date=? WHERE source_type='production_batch' AND source_id=?").run(req.body.production_date, req.params.id);
+      if (Array.isArray(req.body.inputs) || Array.isArray(req.body.outputs)) {
+        const oldOutputs = db.prepare("SELECT material_id, batch_no, base_qty FROM inventory_ledger WHERE source_type='production_batch' AND source_id=? AND direction='in' AND voided=0").all(req.params.id) as { material_id: string; batch_no: string; base_qty: string }[];
+        for (const output of oldOutputs) {
+          const withoutThisOutput = ledgerBalance(db, output.material_id, output.batch_no).minus(output.base_qty);
+          if (withoutThisOutput.lt(0)) throw new Error(`成品批次 ${output.batch_no} 已被交付或领用，不能修改生产批次明细`);
+        }
+        const oldInputs = db.prepare("SELECT material_id, SUM(CAST(base_qty AS REAL)) AS base_qty FROM inventory_ledger WHERE source_type='production_batch' AND source_id=? AND direction='out' AND voided=0 GROUP BY material_id").all(req.params.id) as { material_id: string; base_qty: number }[];
+        for (const input of req.body.inputs ?? []) {
+          requirePositive(input.qty, "投入数量");
+          const baseQty = convert(db, input.material_id, input.qty, input.unit_id);
+          const oldInput = oldInputs.find((item) => item.material_id === input.material_id)?.base_qty ?? 0;
+          if (ledgerBalance(db, input.material_id).plus(oldInput).lt(baseQty)) throw new Error("原材料库存总量不足");
+        }
+        for (const output of req.body.outputs ?? []) requirePositive(output.qty, "产出数量");
+        db.prepare("DELETE FROM inventory_ledger WHERE source_type='production_batch' AND source_id=?").run(req.params.id);
+        for (const input of req.body.inputs ?? []) {
+          const baseQty = convert(db, input.material_id, input.qty, input.unit_id);
+          db.prepare("INSERT INTO inventory_ledger VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id("flow"), nextNo(db, "inventory_ledger", "flow_no", "STK"), "生产领料出库", "production_batch", req.params.id, input.material_id, input.batch_no ?? "总量领用", "out", String(input.qty), input.unit_id, baseQty, req.body.production_date, null, 0, now());
+        }
+        const batch = db.prepare("SELECT batch_no FROM production_batches WHERE id=?").get(req.params.id) as { batch_no: string };
+        for (const output of req.body.outputs ?? []) {
+          const baseQty = convert(db, output.material_id, output.qty, output.unit_id);
+          db.prepare("INSERT INTO inventory_ledger VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id("flow"), nextNo(db, "inventory_ledger", "flow_no", "STK"), output.output_type === "副产品" ? "生产副产品入库" : "生产成品入库", "production_batch", req.params.id, output.material_id, output.batch_no ?? batch.batch_no, "in", String(output.qty), output.unit_id, baseQty, req.body.production_date, null, 0, now());
+        }
+      } else {
+        db.prepare("UPDATE inventory_ledger SET flow_date=? WHERE source_type='production_batch' AND source_id=?").run(req.body.production_date, req.params.id);
+      }
+      db.prepare("UPDATE production_batches SET task_id=?, production_date=?, inputs_json=COALESCE(?,inputs_json), outputs_json=COALESCE(?,outputs_json), loss_note=? WHERE id=?").run(req.body.task_id ?? row.task_id, req.body.production_date, Array.isArray(req.body.inputs) ? JSON.stringify(req.body.inputs) : null, Array.isArray(req.body.outputs) ? JSON.stringify(req.body.outputs) : null, req.body.loss_note ?? null, req.params.id);
+      recalcTask(db, row.task_id);
+      if (req.body.task_id && req.body.task_id !== row.task_id) recalcTask(db, req.body.task_id);
       audit(db, actor(req), "update", "production_batch", req.params.id);
+    });
+    try {
+      tx();
       res.json({ ok: true });
     } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
@@ -1067,20 +1128,22 @@ function buildApp(db = openDb()) {
     const tx = db.transaction(() => {
       const row = db.prepare("SELECT * FROM delivery_orders WHERE id=? AND voided=0").get(req.params.id) as Row | undefined;
       if (!row) throw new Error("交付记录不存在或已作废");
-      const materialId = String(row.material_id);
+      const materialId = String(req.body.material_id ?? row.material_id);
       const unitId = String(req.body.unit_id ?? row.unit_id);
       const qty = String(req.body.qty ?? row.qty);
+      const batchNo = String(req.body.batch_no ?? row.batch_no ?? "总量出库");
       requirePositive(qty, "交付数量");
       const baseQty = convert(db, materialId, qty, unitId);
       const ordered = (db.prepare("SELECT COALESCE(SUM(CAST(base_qty AS REAL)),0) AS v FROM sales_items WHERE order_id=? AND material_id=?").get(row.sales_order_id, materialId) as { v: number }).v;
       const delivered = (db.prepare("SELECT COALESCE(SUM(CAST(base_qty AS REAL)),0) AS v FROM delivery_orders WHERE voided=0 AND sales_order_id=? AND material_id=? AND id!=?").get(row.sales_order_id, materialId, req.params.id) as { v: number }).v;
       if (d(delivered).plus(baseQty).gt(ordered)) throw new Error("修改后交付数量会超过销售订单数量");
-      const rowBatch = String(row.batch_no ?? "总量出库");
-      const useBatchBalance = rowBatch !== "总量出库" && !rowBatch.includes("，") && !rowBatch.includes(",");
-      const availableIncludingThis = ledgerBalance(db, materialId, useBatchBalance ? rowBatch : undefined).plus(String(row.base_qty));
+      const oldBatch = String(row.batch_no ?? "总量出库");
+      const useBatchBalance = batchNo !== "总量出库" && !batchNo.includes("，") && !batchNo.includes(",");
+      const sameBalanceScope = materialId === String(row.material_id) && batchNo === oldBatch;
+      const availableIncludingThis = ledgerBalance(db, materialId, useBatchBalance ? batchNo : undefined).plus(sameBalanceScope ? String(row.base_qty) : 0);
       if (availableIncludingThis.lt(baseQty)) throw new Error("成品批次库存不足，不能修改为该数量");
-      db.prepare("UPDATE delivery_orders SET qty=?, unit_id=?, base_qty=?, delivery_date=? WHERE id=?").run(qty, unitId, baseQty, req.body.delivery_date ?? row.delivery_date, req.params.id);
-      db.prepare("UPDATE inventory_ledger SET qty=?, unit_id=?, base_qty=?, flow_date=? WHERE source_type='delivery_order' AND source_id=?").run(qty, unitId, baseQty, req.body.delivery_date ?? row.delivery_date, req.params.id);
+      db.prepare("UPDATE delivery_orders SET material_id=?, batch_no=?, qty=?, unit_id=?, base_qty=?, delivery_date=? WHERE id=?").run(materialId, batchNo, qty, unitId, baseQty, req.body.delivery_date ?? row.delivery_date, req.params.id);
+      db.prepare("UPDATE inventory_ledger SET material_id=?, batch_no=?, qty=?, unit_id=?, base_qty=?, flow_date=? WHERE source_type='delivery_order' AND source_id=?").run(materialId, batchNo, qty, unitId, baseQty, req.body.delivery_date ?? row.delivery_date, req.params.id);
       recalcSale(db, String(row.sales_order_id));
     });
     try { tx(); audit(db, actor(req), "update", "delivery_order", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }

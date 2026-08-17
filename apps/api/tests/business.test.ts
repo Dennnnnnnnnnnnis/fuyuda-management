@@ -120,6 +120,27 @@ describe("富渔达核心业务闭环", () => {
     expect(JSON.parse(task.planned_inputs_json)).toEqual([{ material_id: raw.id, qty: "40", unit_id: raw.base_unit_id }]);
   });
 
+  it("物料档案编辑可修改新增时录入的类型、库存单位、规格和预警值", async () => {
+    const { buildApp } = await import("../src/server.js");
+    const app = buildApp();
+    const agent = request.agent(app);
+    await agent.post("/api/auth/login").send({ username: "admin", password: "test-password" }).expect(200);
+    const boot = (await agent.get("/api/bootstrap").expect(200)).body;
+    const rawCategory = boot.categories.find((c: any) => c.name === "原材料");
+    const wipCategory = boot.categories.find((c: any) => c.name === "半成品");
+    const kg = boot.units.find((u: any) => u.symbol === "kg");
+    const liter = boot.units.find((u: any) => u.symbol === "L");
+    const material = (await agent.post("/api/materials").send({ name: "测试可编辑物料", category_id: rawCategory.id, base_unit_id: kg.id, spec: "散装", warning_qty: "10" }).expect(201)).body;
+    await agent.put(`/api/materials/${material.id}`).send({ name: "测试可编辑物料-已改", category_id: wipCategory.id, base_unit_id: liter.id, spec: "过程品", warning_qty: "20", enabled: 0, remark: "编辑物料档案" }).expect(200);
+    const updated = (await agent.get("/api/bootstrap").expect(200)).body.materials.find((row: any) => row.id === material.id);
+    expect(updated.name).toBe("测试可编辑物料-已改");
+    expect(updated.category_id).toBe(wipCategory.id);
+    expect(updated.base_unit_id).toBe(liter.id);
+    expect(updated.spec).toBe("过程品");
+    expect(updated.warning_qty).toBe("20");
+    expect(updated.enabled).toBe(0);
+  });
+
   it("数值输入必须阻止负数、零数量和零金额", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
@@ -229,6 +250,25 @@ describe("富渔达核心业务闭环", () => {
     expect(inventory).toBeUndefined();
   });
 
+  it("采购订单编辑可修改新增时录入的物料、数量、单位和单价", async () => {
+    const { buildApp } = await import("../src/server.js");
+    const app = buildApp();
+    const agent = request.agent(app);
+    await agent.post("/api/auth/login").send({ username: "admin", password: "test-password" }).expect(200);
+    const boot = (await agent.get("/api/bootstrap").expect(200)).body;
+    const supplier = boot.partners.find((p: any) => p.type === "supplier");
+    const raw = boot.materials.find((m: any) => m.category_name === "原材料");
+    const kg = boot.units.find((u: any) => u.symbol === "kg");
+    const po = (await agent.post("/api/purchase-orders").send({ supplier_id: supplier.id, source_type: "经营备货", order_date: "2026-08-17", items: [{ material_id: raw.id, qty: "100", unit_id: raw.base_unit_id, price: "4.5" }] }).expect(201)).body;
+    await agent.put(`/api/purchase-orders/${po.id}`).send({ supplier_id: supplier.id, source_type: "经营备货", order_date: "2026-08-18", expected_date: "2026-08-20", remark: "编辑采购明细", items: [{ material_id: raw.id, qty: "120", unit_id: kg.id, price: "5" }] }).expect(200);
+    const order = (await agent.get("/api/purchase-orders").expect(200)).body.find((row: any) => row.id === po.id);
+    expect(order.order_date).toBe("2026-08-18");
+    expect(order.material_id).toBe(raw.id);
+    expect(order.order_qty).toBe(120);
+    expect(order.price).toBe(5);
+    expect(order.total_amount).toBe("600.00");
+  });
+
   it("销售订单可编辑并在无关联业务时作废", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
@@ -237,11 +277,16 @@ describe("富渔达核心业务闭环", () => {
     const boot = (await agent.get("/api/bootstrap").expect(200)).body;
     const customer = boot.partners.find((p: any) => p.type === "customer");
     const product = boot.materials.find((m: any) => m.category_name === "成品");
+    const wip = boot.materials.find((m: any) => m.category_name === "半成品") ?? product;
     const liter = boot.units.find((u: any) => u.symbol === "L");
     const so = (await agent.post("/api/sales-orders").send({ customer_id: customer.id, order_date: "2026-08-16", items: [{ material_id: product.id, qty: "10", unit_id: liter.id, price: "16" }] }).expect(201)).body;
-    await agent.put(`/api/sales-orders/${so.id}`).send({ customer_id: customer.id, order_date: "2026-08-17", expected_date: "2026-08-20", remark: "编辑销售订单" }).expect(200);
+    await agent.put(`/api/sales-orders/${so.id}`).send({ customer_id: customer.id, order_date: "2026-08-17", expected_date: "2026-08-20", remark: "编辑销售订单", items: [{ material_id: wip.id, qty: "12", unit_id: liter.id, price: "18" }] }).expect(200);
     let order = (await agent.get("/api/sales-orders").expect(200)).body.find((row: any) => row.id === so.id);
     expect(order.order_date).toBe("2026-08-17");
+    expect(order.material_id).toBe(wip.id);
+    expect(order.order_qty).toBe(12);
+    expect(order.price).toBe(18);
+    expect(order.total_amount).toBe("216.00");
     await agent.delete(`/api/sales-orders/${so.id}`).expect(200);
     order = (await agent.get("/api/sales-orders").expect(200)).body.find((row: any) => row.id === so.id);
     expect(order.status).toBe("已取消");
@@ -278,13 +323,17 @@ describe("富渔达核心业务闭环", () => {
     const supplier = boot.partners.find((p: any) => p.type === "supplier");
     const raw = boot.materials.find((m: any) => m.category_name === "原材料");
     const product = boot.materials.find((m: any) => m.category_name === "成品");
+    const wip = boot.materials.find((m: any) => m.category_name === "半成品") ?? product;
     const liter = boot.units.find((u: any) => u.symbol === "L");
     await agent.post("/api/goods-receipts").send({ supplier_id: supplier.id, material_id: raw.id, batch_no: "TEST-PB-RAW", qty: "500", unit_id: raw.base_unit_id, receipt_date: "2026-08-16", source_type: "期初/补录" }).expect(201);
     const task = (await agent.post("/api/production-tasks").send({ production_type: "库存备货", product_id: product.id, plan_qty: "100", unit_id: liter.id, plan_date: "2026-08-16" }).expect(201)).body;
     const batch = (await agent.post("/api/production-batches").send({ task_id: task.id, production_date: "2026-08-16", inputs: [{ material_id: raw.id, batch_no: "TEST-PB-RAW", qty: "200", unit_id: raw.base_unit_id }], outputs: [{ material_id: product.id, batch_no: "TEST-PB-OIL", qty: "100", unit_id: liter.id, output_type: "成品" }] }).expect(201)).body;
-    await agent.put(`/api/production-batches/${batch.id}`).send({ production_date: "2026-08-17", loss_note: "测试编辑损耗说明" }).expect(200);
+    await agent.put(`/api/production-batches/${batch.id}`).send({ task_id: task.id, production_date: "2026-08-17", loss_note: "测试编辑备注", inputs: [{ material_id: raw.id, qty: "180", unit_id: raw.base_unit_id }], outputs: [{ material_id: wip.id, qty: "90", unit_id: liter.id, output_type: "半成品" }] }).expect(200);
     let listed = (await agent.get("/api/production-batches").expect(200)).body.find((row: any) => row.id === batch.id);
     expect(listed.production_date).toBe("2026-08-17");
+    expect(JSON.parse(listed.inputs_json)[0].qty).toBe("180");
+    expect(JSON.parse(listed.outputs_json)[0].material_id).toBe(wip.id);
+    expect((await agent.get("/api/inventory").expect(200)).body.find((row: any) => row.material_id === wip.id)?.base_qty).toBe(90);
     await agent.delete(`/api/production-batches/${batch.id}`).expect(200);
     expect((await agent.get("/api/inventory").expect(200)).body.find((row: any) => row.batch_no === "TEST-PB-OIL")).toBeUndefined();
     const updatedTask = (await agent.get("/api/production-tasks").expect(200)).body.find((row: any) => row.id === task.id);
@@ -301,13 +350,16 @@ describe("富渔达核心业务闭环", () => {
     const product = boot.materials.find((m: any) => m.category_name === "成品");
     const liter = boot.units.find((u: any) => u.symbol === "L");
     await agent.post("/api/goods-receipts").send({ material_id: product.id, batch_no: "TEST-DO-OIL", qty: "100", unit_id: liter.id, receipt_date: "2026-08-16", source_type: "期初/补录" }).expect(201);
+    await agent.post("/api/goods-receipts").send({ material_id: product.id, batch_no: "TEST-DO-OIL-B", qty: "80", unit_id: liter.id, receipt_date: "2026-08-16", source_type: "期初/补录" }).expect(201);
     const so = (await agent.post("/api/sales-orders").send({ customer_id: customer.id, order_date: "2026-08-16", items: [{ material_id: product.id, qty: "100", unit_id: liter.id, price: "16" }] }).expect(201)).body;
     const delivery = (await agent.post("/api/delivery-orders").send({ sales_order_id: so.id, material_id: product.id, batch_no: "TEST-DO-OIL", qty: "60", unit_id: liter.id, delivery_date: "2026-08-16" }).expect(201)).body;
-    await agent.put(`/api/delivery-orders/${delivery.id}`).send({ qty: "40", unit_id: liter.id, delivery_date: "2026-08-17" }).expect(200);
+    await agent.put(`/api/delivery-orders/${delivery.id}`).send({ material_id: product.id, batch_no: "TEST-DO-OIL-B", qty: "40", unit_id: liter.id, delivery_date: "2026-08-17" }).expect(200);
     let order = (await agent.get("/api/sales-orders").expect(200)).body.find((row: any) => row.id === so.id);
     expect(order.delivery_status).toBe("部分发货");
     let inventory = (await agent.get("/api/inventory").expect(200)).body.find((row: any) => row.batch_no === "TEST-DO-OIL");
-    expect(inventory.base_qty).toBe(60);
+    expect(inventory.base_qty).toBe(100);
+    inventory = (await agent.get("/api/inventory").expect(200)).body.find((row: any) => row.batch_no === "TEST-DO-OIL-B");
+    expect(inventory.base_qty).toBe(40);
     await agent.delete(`/api/delivery-orders/${delivery.id}`).expect(200);
     order = (await agent.get("/api/sales-orders").expect(200)).body.find((row: any) => row.id === so.id);
     expect(order.delivery_status).toBe("未发货");
