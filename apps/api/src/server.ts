@@ -615,6 +615,42 @@ function buildApp(db = openDb()) {
     return ((req as Request & { user?: { username: string } }).user?.username) ?? "anonymous";
   }
 
+  function countRefs(sql: string, ...params: unknown[]) {
+    return Number((db.prepare(sql).get(...params) as { c: number } | undefined)?.c ?? 0);
+  }
+
+  function masterReferenceMessage(entity: string, entityId: string) {
+    const checks: Record<string, [string, string][]> = {
+      units: [
+        ["物料档案", "SELECT COUNT(*) AS c FROM materials WHERE base_unit_id=?"],
+        ["采购明细", "SELECT COUNT(*) AS c FROM purchase_items WHERE unit_id=?"],
+        ["入库记录", "SELECT COUNT(*) AS c FROM goods_receipts WHERE unit_id=?"],
+        ["销售明细", "SELECT COUNT(*) AS c FROM sales_items WHERE unit_id=?"],
+        ["生产计划", "SELECT COUNT(*) AS c FROM production_tasks WHERE unit_id=?"],
+        ["库存流水", "SELECT COUNT(*) AS c FROM inventory_ledger WHERE unit_id=?"],
+        ["单位换算", "SELECT COUNT(*) AS c FROM unit_conversions WHERE from_unit_id=? OR to_unit_id=?"]
+      ],
+      materials: [
+        ["采购明细", "SELECT COUNT(*) AS c FROM purchase_items WHERE material_id=?"],
+        ["入库记录", "SELECT COUNT(*) AS c FROM goods_receipts WHERE material_id=?"],
+        ["销售明细", "SELECT COUNT(*) AS c FROM sales_items WHERE material_id=?"],
+        ["生产计划", "SELECT COUNT(*) AS c FROM production_tasks WHERE product_id=?"],
+        ["库存流水", "SELECT COUNT(*) AS c FROM inventory_ledger WHERE material_id=?"],
+        ["单位换算", "SELECT COUNT(*) AS c FROM unit_conversions WHERE material_id=?"]
+      ],
+      partners: [
+        ["采购订单", "SELECT COUNT(*) AS c FROM purchase_orders WHERE supplier_id=?"],
+        ["到货入库", "SELECT COUNT(*) AS c FROM goods_receipts WHERE supplier_id=?"],
+        ["销售订单", "SELECT COUNT(*) AS c FROM sales_orders WHERE customer_id=?"]
+      ]
+    };
+    const refs = (checks[entity] ?? [])
+      .map(([label, sql]) => ({ label, count: sql.includes(" OR ") ? countRefs(sql, entityId, entityId) : countRefs(sql, entityId) }))
+      .filter((item) => item.count > 0);
+    if (!refs.length) return "";
+    return `已被${refs.map((item) => `${item.label} ${item.count} 条`).join("、")}引用，不能直接删除；请先处理关联业务，或在编辑中改为停用。`;
+  }
+
   function crud(table: string, entity: string, writable: string[]) {
     app.get(`/api/${entity}`, requireAuth, (req, res) => {
       const q = String(req.query.q ?? "").trim();
@@ -653,9 +689,19 @@ function buildApp(db = openDb()) {
       }
     });
     app.delete(`/api/${entity}/:id`, requireAuth, (req, res) => {
-      db.prepare(`UPDATE ${table} SET enabled=0, updated_at=? WHERE id=?`).run(now(), req.params.id);
-      audit(db, actor(req), "disable", entity, req.params.id);
-      res.json({ ok: true });
+      try {
+        const blocked = masterReferenceMessage(entity, req.params.id);
+        if (blocked) {
+          audit(db, actor(req), "delete_blocked", entity, req.params.id, "failed", { reason: blocked });
+          return res.status(409).json({ error: blocked });
+        }
+        const result = db.prepare(`DELETE FROM ${table} WHERE id=?`).run(req.params.id);
+        if (!result.changes) throw new Error("记录不存在或已删除");
+        audit(db, actor(req), "delete", entity, req.params.id);
+        res.json({ ok: true });
+      } catch (error) {
+        res.status(400).json({ error: error instanceof Error ? error.message : "删除失败" });
+      }
     });
   }
 
@@ -761,9 +807,9 @@ function buildApp(db = openDb()) {
   app.delete("/api/unit-conversions/:id", requireAuth, (req, res) => {
     try {
       const row = db.prepare("SELECT from_unit_id, to_unit_id FROM unit_conversions WHERE id=? AND material_id IS NULL AND enabled=1").get(req.params.id) as { from_unit_id: string; to_unit_id: string } | undefined;
-      if (!row) throw new Error("换算关系不存在或已停用");
-      db.prepare("UPDATE unit_conversions SET enabled=0 WHERE material_id IS NULL AND ((from_unit_id=? AND to_unit_id=?) OR (from_unit_id=? AND to_unit_id=?))").run(row.from_unit_id, row.to_unit_id, row.to_unit_id, row.from_unit_id);
-      audit(db, actor(req), "disable", "unit_conversion", req.params.id, "success", row);
+      if (!row) throw new Error("换算关系不存在或已删除");
+      db.prepare("DELETE FROM unit_conversions WHERE material_id IS NULL AND ((from_unit_id=? AND to_unit_id=?) OR (from_unit_id=? AND to_unit_id=?))").run(row.from_unit_id, row.to_unit_id, row.to_unit_id, row.from_unit_id);
+      audit(db, actor(req), "delete", "unit_conversion", req.params.id, "success", row);
       res.json({ ok: true });
     } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
@@ -824,10 +870,11 @@ function buildApp(db = openDb()) {
   });
   app.delete("/api/purchase-orders/:id", requireAuth, (req, res) => {
     try {
-      const posted = (db.prepare("SELECT (SELECT COUNT(*) FROM goods_receipts WHERE purchase_order_id=? AND voided=0) + (SELECT COUNT(*) FROM purchase_payments WHERE purchase_order_id=? AND voided=0) AS count").get(req.params.id, req.params.id) as { count: number }).count;
-      if (posted) throw new Error("采购订单已有入库或付款记录，请先作废关联业务后再处理");
-      db.prepare("UPDATE purchase_orders SET status='已取消', arrival_status='已取消', payment_status='已取消', updated_at=? WHERE id=?").run(now(), req.params.id);
-      audit(db, actor(req), "void", "purchase_order", req.params.id, "success");
+      const linked = (db.prepare("SELECT (SELECT COUNT(*) FROM goods_receipts WHERE purchase_order_id=?) + (SELECT COUNT(*) FROM purchase_payments WHERE purchase_order_id=?) AS count").get(req.params.id, req.params.id) as { count: number }).count;
+      if (linked) throw new Error("采购订单已有入库或付款记录，请先删除关联业务后再删除订单");
+      const result = db.prepare("DELETE FROM purchase_orders WHERE id=?").run(req.params.id);
+      if (!result.changes) throw new Error("采购订单不存在或已删除");
+      audit(db, actor(req), "delete", "purchase_order", req.params.id, "success");
       res.json({ ok: true });
     } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
@@ -882,7 +929,7 @@ function buildApp(db = openDb()) {
   app.put("/api/goods-receipts/:id", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       const row = db.prepare("SELECT * FROM goods_receipts WHERE id=? AND voided=0").get(req.params.id) as Row | undefined;
-      if (!row) throw new Error("入库记录不存在或已作废");
+      if (!row) throw new Error("入库记录不存在或已删除");
       const materialId = String(req.body.material_id ?? row.material_id);
       const unitId = String(req.body.unit_id ?? row.unit_id);
       const qty = String(req.body.qty ?? row.qty);
@@ -895,7 +942,7 @@ function buildApp(db = openDb()) {
         if (d(arrived).plus(baseQty).gt(ordered)) throw new Error("修改后入库数量会超过采购订单数量");
       }
       const availableAfterRemovingThis = ledgerBalance(db, String(row.material_id), String(row.batch_no)).minus(String(row.base_qty));
-      if (availableAfterRemovingThis.lt(0)) throw new Error("该入库批次已有后续出库，不能修改数量或批次，请先作废后续业务");
+      if (availableAfterRemovingThis.lt(0)) throw new Error("该入库批次已有后续出库，不能修改数量或批次，请先删除后续业务");
       db.prepare("UPDATE goods_receipts SET material_id=?, batch_no=?, qty=?, unit_id=?, base_qty=?, receipt_date=?, source_type=?, remark=? WHERE id=?").run(materialId, batchNo, qty, unitId, baseQty, req.body.receipt_date ?? row.receipt_date, req.body.source_type ?? row.source_type, req.body.remark ?? null, req.params.id);
       db.prepare("UPDATE inventory_ledger SET material_id=?, batch_no=?, qty=?, unit_id=?, base_qty=?, flow_date=?, flow_type=?, remark=? WHERE source_type='goods_receipt' AND source_id=?").run(materialId, batchNo, qty, unitId, baseQty, req.body.receipt_date ?? row.receipt_date, req.body.source_type ?? row.source_type, req.body.remark ?? null, req.params.id);
       if (row.purchase_order_id) recalcPurchase(db, String(row.purchase_order_id));
@@ -903,7 +950,7 @@ function buildApp(db = openDb()) {
     try { tx(); audit(db, actor(req), "update", "goods_receipt", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
   app.delete("/api/goods-receipts/:id", requireAuth, (req, res) => {
-    const tx = db.transaction(() => { const row = db.prepare("SELECT * FROM goods_receipts WHERE id=? AND voided=0").get(req.params.id) as Row | undefined; if (!row) throw new Error("入库记录不存在或已作废"); const balanceWithoutThis = ledgerBalance(db, String(row.material_id), String(row.batch_no)).minus(String(row.base_qty)); if (balanceWithoutThis.lt(0)) throw new Error("该批次已有后续出库，不能直接作废入库，请先作废关联出库或生产批次"); db.prepare("UPDATE goods_receipts SET voided=1 WHERE id=?").run(req.params.id); db.prepare("UPDATE inventory_ledger SET voided=1 WHERE source_type='goods_receipt' AND source_id=?").run(req.params.id); if (row.purchase_order_id) recalcPurchase(db, String(row.purchase_order_id)); }); try { tx(); audit(db, actor(req), "void", "goods_receipt", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
+    const tx = db.transaction(() => { const row = db.prepare("SELECT * FROM goods_receipts WHERE id=? AND voided=0").get(req.params.id) as Row | undefined; if (!row) throw new Error("入库记录不存在或已删除"); const balanceWithoutThis = ledgerBalance(db, String(row.material_id), String(row.batch_no)).minus(String(row.base_qty)); if (balanceWithoutThis.lt(0)) throw new Error("该批次已有后续出库，不能直接删除入库，请先删除关联出库或生产批次"); db.prepare("DELETE FROM inventory_ledger WHERE source_type='goods_receipt' AND source_id=?").run(req.params.id); db.prepare("DELETE FROM goods_receipts WHERE id=?").run(req.params.id); if (row.purchase_order_id) recalcPurchase(db, String(row.purchase_order_id)); }); try { tx(); audit(db, actor(req), "delete", "goods_receipt", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
 
   app.post("/api/sales-orders", requireAuth, (req, res) => {
@@ -963,16 +1010,17 @@ function buildApp(db = openDb()) {
   });
   app.delete("/api/sales-orders/:id", requireAuth, (req, res) => {
     try {
-      const linked = (db.prepare("SELECT (SELECT COUNT(*) FROM delivery_orders WHERE sales_order_id=? AND voided=0) + (SELECT COUNT(*) FROM sales_receipts WHERE sales_order_id=? AND voided=0) + (SELECT COUNT(*) FROM production_tasks WHERE sales_order_id=? AND status!='已取消') AS count").get(req.params.id, req.params.id, req.params.id) as { count: number }).count;
-      if (linked) throw new Error("销售订单已有生产、交付或收款记录，请先作废关联业务后再处理");
-      db.prepare("UPDATE sales_orders SET status='已取消', production_status='已取消', delivery_status='已取消', receipt_status='已取消', updated_at=? WHERE id=?").run(now(), req.params.id);
-      audit(db, actor(req), "void", "sales_order", req.params.id, "success");
+      const linked = (db.prepare("SELECT (SELECT COUNT(*) FROM delivery_orders WHERE sales_order_id=?) + (SELECT COUNT(*) FROM sales_receipts WHERE sales_order_id=?) + (SELECT COUNT(*) FROM production_tasks WHERE sales_order_id=?) AS count").get(req.params.id, req.params.id, req.params.id) as { count: number }).count;
+      if (linked) throw new Error("销售订单已有生产、交付或收款记录，请先删除关联业务后再删除订单");
+      const result = db.prepare("DELETE FROM sales_orders WHERE id=?").run(req.params.id);
+      if (!result.changes) throw new Error("销售订单不存在或已删除");
+      audit(db, actor(req), "delete", "sales_order", req.params.id, "success");
       res.json({ ok: true });
     } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
   app.get("/api/purchase-payments", requireAuth, (_req, res) => res.json(db.prepare("SELECT pp.id, pp.payment_no, po.order_no, pp.amount, pp.paid_date, pp.method, pp.reference_no, pp.remark FROM purchase_payments pp JOIN purchase_orders po ON po.id=pp.purchase_order_id WHERE pp.voided=0 ORDER BY pp.created_at DESC").all()));
-  app.put("/api/purchase-payments/:id", requireAuth, (req, res) => { const tx = db.transaction(() => { requirePositive(req.body.amount, "付款金额"); const row = db.prepare("SELECT purchase_order_id FROM purchase_payments WHERE id=? AND voided=0").get(req.params.id) as { purchase_order_id?: string } | undefined; if (!row) throw new Error("付款记录不存在或已作废"); const total = (db.prepare("SELECT total_amount FROM purchase_orders WHERE id=?").get(row.purchase_order_id) as { total_amount: string }).total_amount; const other = (db.prepare("SELECT COALESCE(SUM(CAST(amount AS REAL)),0) AS value FROM purchase_payments WHERE purchase_order_id=? AND voided=0 AND id!=?").get(row.purchase_order_id, req.params.id) as { value: number }).value; if (d(other).plus(req.body.amount).gt(total)) throw new Error("累计付款不能超过采购订单金额"); db.prepare("UPDATE purchase_payments SET amount=?, paid_date=?, method=?, reference_no=?, remark=? WHERE id=?").run(String(req.body.amount), req.body.paid_date, req.body.method ?? null, req.body.reference_no ?? null, req.body.remark ?? null, req.params.id); recalcPurchase(db, row.purchase_order_id!); }); try { tx(); audit(db, actor(req), "update", "purchase_payment", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); } });
-  app.delete("/api/purchase-payments/:id", requireAuth, (req, res) => { const tx = db.transaction(() => { const row = db.prepare("SELECT purchase_order_id FROM purchase_payments WHERE id=? AND voided=0").get(req.params.id) as { purchase_order_id?: string } | undefined; if (!row) throw new Error("付款记录不存在或已作废"); db.prepare("UPDATE purchase_payments SET voided=1 WHERE id=?").run(req.params.id); recalcPurchase(db, row.purchase_order_id!); }); try { tx(); audit(db, actor(req), "void", "purchase_payment", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); } });
+  app.put("/api/purchase-payments/:id", requireAuth, (req, res) => { const tx = db.transaction(() => { requirePositive(req.body.amount, "付款金额"); const row = db.prepare("SELECT purchase_order_id FROM purchase_payments WHERE id=? AND voided=0").get(req.params.id) as { purchase_order_id?: string } | undefined; if (!row) throw new Error("付款记录不存在或已删除"); const total = (db.prepare("SELECT total_amount FROM purchase_orders WHERE id=?").get(row.purchase_order_id) as { total_amount: string }).total_amount; const other = (db.prepare("SELECT COALESCE(SUM(CAST(amount AS REAL)),0) AS value FROM purchase_payments WHERE purchase_order_id=? AND voided=0 AND id!=?").get(row.purchase_order_id, req.params.id) as { value: number }).value; if (d(other).plus(req.body.amount).gt(total)) throw new Error("累计付款不能超过采购订单金额"); db.prepare("UPDATE purchase_payments SET amount=?, paid_date=?, method=?, reference_no=?, remark=? WHERE id=?").run(String(req.body.amount), req.body.paid_date, req.body.method ?? null, req.body.reference_no ?? null, req.body.remark ?? null, req.params.id); recalcPurchase(db, row.purchase_order_id!); }); try { tx(); audit(db, actor(req), "update", "purchase_payment", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); } });
+  app.delete("/api/purchase-payments/:id", requireAuth, (req, res) => { const tx = db.transaction(() => { const row = db.prepare("SELECT purchase_order_id FROM purchase_payments WHERE id=? AND voided=0").get(req.params.id) as { purchase_order_id?: string } | undefined; if (!row) throw new Error("付款记录不存在或已删除"); db.prepare("DELETE FROM purchase_payments WHERE id=?").run(req.params.id); recalcPurchase(db, row.purchase_order_id!); }); try { tx(); audit(db, actor(req), "delete", "purchase_payment", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); } });
 
   app.post("/api/production-tasks", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
@@ -1005,7 +1053,7 @@ function buildApp(db = openDb()) {
       const task = db.prepare("SELECT sales_order_id FROM production_tasks WHERE id=? AND status!='已取消'").get(req.params.id) as { sales_order_id?: string } | undefined;
       if (!task) throw new Error("生产计划不存在或已取消");
       const batches = (db.prepare("SELECT COUNT(*) AS c FROM production_batches WHERE task_id=? AND voided=0").get(req.params.id) as { c: number }).c;
-      if (batches) throw new Error("生产计划已有生产批次，不能直接编辑，请先作废生产批次");
+      if (batches) throw new Error("生产计划已有生产批次，不能直接编辑，请先删除生产批次");
       requirePositive(req.body.plan_qty, "计划数量");
       for (const input of req.body.planned_inputs ?? []) requirePositive(input.qty, "计划原料数量");
       const baseQty = convert(db, req.body.product_id, req.body.plan_qty, req.body.unit_id);
@@ -1018,14 +1066,14 @@ function buildApp(db = openDb()) {
   });
   app.delete("/api/production-tasks/:id", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
-      const task = db.prepare("SELECT sales_order_id FROM production_tasks WHERE id=? AND status!='已取消'").get(req.params.id) as { sales_order_id?: string } | undefined;
-      if (!task) throw new Error("生产计划不存在或已取消");
-      const batches = (db.prepare("SELECT COUNT(*) AS c FROM production_batches WHERE task_id=? AND voided=0").get(req.params.id) as { c: number }).c;
-      if (batches) throw new Error("生产计划已有生产批次，不能删除，请先作废生产批次");
-      db.prepare("UPDATE production_tasks SET status='已取消', updated_at=? WHERE id=?").run(now(), req.params.id);
+      const task = db.prepare("SELECT sales_order_id FROM production_tasks WHERE id=?").get(req.params.id) as { sales_order_id?: string } | undefined;
+      if (!task) throw new Error("生产计划不存在或已删除");
+      const batches = (db.prepare("SELECT COUNT(*) AS c FROM production_batches WHERE task_id=?").get(req.params.id) as { c: number }).c;
+      if (batches) throw new Error("生产计划已有生产批次，不能直接删除，请先删除生产批次");
+      db.prepare("DELETE FROM production_tasks WHERE id=?").run(req.params.id);
       if (task.sales_order_id) recalcSale(db, task.sales_order_id);
     });
-    try { tx(); audit(db, actor(req), "void", "production_task", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
+    try { tx(); audit(db, actor(req), "delete", "production_task", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
   app.get("/api/production-batches", requireAuth, (_req, res) => {
     const rows = db.prepare("SELECT pb.id, pb.task_id, pt.task_no, pb.batch_no, pb.production_date, pb.inputs_json, pb.outputs_json, pb.loss_note, pb.created_at FROM production_batches pb JOIN production_tasks pt ON pt.id=pb.task_id WHERE pb.voided=0 ORDER BY pb.created_at DESC").all() as Row[];
@@ -1065,7 +1113,7 @@ function buildApp(db = openDb()) {
   app.put("/api/production-batches/:id", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       const row = db.prepare("SELECT id, task_id FROM production_batches WHERE id=? AND voided=0").get(req.params.id) as { id: string; task_id: string } | undefined;
-      if (!row) throw new Error("生产批次不存在或已作废");
+      if (!row) throw new Error("生产批次不存在或已删除");
       if (Array.isArray(req.body.inputs) || Array.isArray(req.body.outputs)) {
         const oldOutputs = db.prepare("SELECT material_id, batch_no, base_qty FROM inventory_ledger WHERE source_type='production_batch' AND source_id=? AND direction='in' AND voided=0").all(req.params.id) as { material_id: string; batch_no: string; base_qty: string }[];
         for (const output of oldOutputs) {
@@ -1106,17 +1154,17 @@ function buildApp(db = openDb()) {
   app.delete("/api/production-batches/:id", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       const row = db.prepare("SELECT task_id FROM production_batches WHERE id=? AND voided=0").get(req.params.id) as { task_id: string } | undefined;
-      if (!row) throw new Error("生产批次不存在或已作废");
+      if (!row) throw new Error("生产批次不存在或已删除");
       const outputs = db.prepare("SELECT material_id, batch_no, base_qty FROM inventory_ledger WHERE source_type='production_batch' AND source_id=? AND direction='in' AND voided=0").all(req.params.id) as { material_id: string; batch_no: string; base_qty: string }[];
       for (const output of outputs) {
         const withoutThisOutput = ledgerBalance(db, output.material_id, output.batch_no).minus(output.base_qty);
-        if (withoutThisOutput.lt(0)) throw new Error(`成品批次 ${output.batch_no} 已被交付或领用，不能作废生产批次`);
+        if (withoutThisOutput.lt(0)) throw new Error(`成品批次 ${output.batch_no} 已被交付或领用，不能删除生产批次`);
       }
-      db.prepare("UPDATE production_batches SET voided=1 WHERE id=?").run(req.params.id);
-      db.prepare("UPDATE inventory_ledger SET voided=1 WHERE source_type='production_batch' AND source_id=?").run(req.params.id);
+      db.prepare("DELETE FROM inventory_ledger WHERE source_type='production_batch' AND source_id=?").run(req.params.id);
+      db.prepare("DELETE FROM production_batches WHERE id=?").run(req.params.id);
       recalcTask(db, row.task_id);
     });
-    try { tx(); audit(db, actor(req), "void", "production_batch", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
+    try { tx(); audit(db, actor(req), "delete", "production_batch", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
 
   app.post("/api/delivery-orders", requireAuth, (req, res) => {
@@ -1156,7 +1204,7 @@ function buildApp(db = openDb()) {
   app.put("/api/delivery-orders/:id", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       const row = db.prepare("SELECT * FROM delivery_orders WHERE id=? AND voided=0").get(req.params.id) as Row | undefined;
-      if (!row) throw new Error("交付记录不存在或已作废");
+      if (!row) throw new Error("交付记录不存在或已删除");
       const materialId = String(req.body.material_id ?? row.material_id);
       const unitId = String(req.body.unit_id ?? row.unit_id);
       const qty = String(req.body.qty ?? row.qty);
@@ -1180,19 +1228,19 @@ function buildApp(db = openDb()) {
   app.delete("/api/delivery-orders/:id", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       const row = db.prepare("SELECT sales_order_id FROM delivery_orders WHERE id=? AND voided=0").get(req.params.id) as { sales_order_id: string } | undefined;
-      if (!row) throw new Error("交付记录不存在或已作废");
-      db.prepare("UPDATE delivery_orders SET voided=1 WHERE id=?").run(req.params.id);
-      db.prepare("UPDATE inventory_ledger SET voided=1 WHERE source_type='delivery_order' AND source_id=?").run(req.params.id);
+      if (!row) throw new Error("交付记录不存在或已删除");
+      db.prepare("DELETE FROM inventory_ledger WHERE source_type='delivery_order' AND source_id=?").run(req.params.id);
+      db.prepare("DELETE FROM delivery_orders WHERE id=?").run(req.params.id);
       recalcSale(db, row.sales_order_id);
     });
-    try { tx(); audit(db, actor(req), "void", "delivery_order", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
+    try { tx(); audit(db, actor(req), "delete", "delivery_order", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
   app.get("/api/sales-receipts", requireAuth, (_req, res) => res.json(db.prepare("SELECT sr.id, sr.sales_order_id, sr.receipt_no, so.order_no, sr.amount, sr.received_date, sr.method, sr.reference_no, sr.remark FROM sales_receipts sr JOIN sales_orders so ON so.id=sr.sales_order_id WHERE sr.voided=0 ORDER BY sr.created_at DESC").all()));
   app.put("/api/sales-receipts/:id", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       requirePositive(req.body.amount, "收款金额");
       const row = db.prepare("SELECT sales_order_id FROM sales_receipts WHERE id=? AND voided=0").get(req.params.id) as { sales_order_id: string } | undefined;
-      if (!row) throw new Error("收款记录不存在或已作废");
+      if (!row) throw new Error("收款记录不存在或已删除");
       const total = (db.prepare("SELECT total_amount FROM sales_orders WHERE id=?").get(row.sales_order_id) as { total_amount: string }).total_amount;
       const other = (db.prepare("SELECT COALESCE(SUM(CAST(amount AS REAL)),0) AS value FROM sales_receipts WHERE sales_order_id=? AND voided=0 AND id!=?").get(row.sales_order_id, req.params.id) as { value: number }).value;
       if (d(other).plus(req.body.amount).gt(total)) throw new Error("累计收款不能超过销售订单金额");
@@ -1204,11 +1252,11 @@ function buildApp(db = openDb()) {
   app.delete("/api/sales-receipts/:id", requireAuth, (req, res) => {
     const tx = db.transaction(() => {
       const row = db.prepare("SELECT sales_order_id FROM sales_receipts WHERE id=? AND voided=0").get(req.params.id) as { sales_order_id: string } | undefined;
-      if (!row) throw new Error("收款记录不存在或已作废");
-      db.prepare("UPDATE sales_receipts SET voided=1 WHERE id=?").run(req.params.id);
+      if (!row) throw new Error("收款记录不存在或已删除");
+      db.prepare("DELETE FROM sales_receipts WHERE id=?").run(req.params.id);
       recalcSale(db, row.sales_order_id);
     });
-    try { tx(); audit(db, actor(req), "void", "sales_receipt", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
+    try { tx(); audit(db, actor(req), "delete", "sales_receipt", req.params.id); res.json({ ok: true }); } catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
 
   app.get("/api/inventory", requireAuth, (_req, res) => {

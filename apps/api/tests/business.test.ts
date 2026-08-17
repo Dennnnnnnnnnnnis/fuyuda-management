@@ -141,6 +141,31 @@ describe("富渔达核心业务闭环", () => {
     expect(updated.enabled).toBe(0);
   });
 
+  it("基础资料未引用可物理删除，已引用资料会阻止删除", async () => {
+    const { buildApp } = await import("../src/server.js");
+    const app = buildApp();
+    const agent = request.agent(app);
+    await agent.post("/api/auth/login").send({ username: "admin", password: "test-password" }).expect(200);
+    const boot = (await agent.get("/api/bootstrap").expect(200)).body;
+    const rawCategory = boot.categories.find((c: any) => c.name === "原材料");
+    const kg = boot.units.find((u: any) => u.symbol === "kg");
+    const unusedUnit = (await agent.post("/api/units").send({ name: "临时单位", unit_group: "自定义" }).expect(201)).body;
+    const unusedMaterial = (await agent.post("/api/materials").send({ name: "临时物料", category_id: rawCategory.id, base_unit_id: kg.id, warning_qty: "0" }).expect(201)).body;
+    const unusedPartner = (await agent.post("/api/partners").send({ type: "supplier", name: "临时供应商" }).expect(201)).body;
+
+    await agent.delete(`/api/units/${unusedUnit.id}`).expect(200);
+    await agent.delete(`/api/materials/${unusedMaterial.id}`).expect(200);
+    await agent.delete(`/api/partners/${unusedPartner.id}`).expect(200);
+    const afterDelete = (await agent.get("/api/bootstrap").expect(200)).body;
+    expect(afterDelete.units.some((row: any) => row.id === unusedUnit.id)).toBe(false);
+    expect(afterDelete.materials.some((row: any) => row.id === unusedMaterial.id)).toBe(false);
+    expect(afterDelete.partners.some((row: any) => row.id === unusedPartner.id)).toBe(false);
+
+    const referencedUnitDelete = await agent.delete(`/api/units/${kg.id}`);
+    expect(referencedUnitDelete.status).toBe(409);
+    expect(referencedUnitDelete.body.error).toContain("不能直接删除");
+  });
+
   it("数值输入必须阻止负数、零数量和零金额", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
@@ -178,10 +203,14 @@ describe("富渔达核心业务闭环", () => {
     expect(conversions.some((item: any) => item.from_unit_id === barrel.id && item.to_unit_id === raw.base_unit_id && item.factor === "20.000000000")).toBe(true);
     expect(conversions.some((item: any) => item.from_unit_id === raw.base_unit_id && item.to_unit_id === barrel.id && item.factor === "0.050000000")).toBe(true);
     const purchase = (await agent.post("/api/purchase-orders").send({ supplier_id: supplier.id, source_type: "经营备货", order_date: "2026-08-16", items: [{ material_id: raw.id, qty: "2", unit_id: barrel.id, price: "100" }] }).expect(201)).body;
-    await agent.post("/api/purchase-payments").send({ purchase_order_id: purchase.id, amount: "100", paid_date: "2026-08-16" }).expect(201);
-    const order = (await agent.get("/api/purchase-orders").expect(200)).body.find((item: any) => item.id === purchase.id);
+    const payment = (await agent.post("/api/purchase-payments").send({ purchase_order_id: purchase.id, amount: "100", paid_date: "2026-08-16" }).expect(201)).body;
+    let order = (await agent.get("/api/purchase-orders").expect(200)).body.find((item: any) => item.id === purchase.id);
     expect(order.payment_status).toBe("部分付款");
     expect(order.paid_amount).toBe(100);
+    await agent.delete(`/api/purchase-payments/${payment.id}`).expect(200);
+    order = (await agent.get("/api/purchase-orders").expect(200)).body.find((item: any) => item.id === purchase.id);
+    expect(order.payment_status).toBe("未付款");
+    expect((await agent.get("/api/purchase-payments").expect(200)).body.find((item: any) => item.id === payment.id)).toBeUndefined();
     await agent.put("/api/ai/settings").send({ provider: "DeepSeek", base_url: "https://api.deepseek.com", model: "deepseek-chat" }).expect(200);
     await agent.post("/api/ai/query").send({ message: "查询库存" }).expect(200);
     const messages = (await agent.get("/api/ai/messages").expect(200)).body;
@@ -212,7 +241,7 @@ describe("富渔达核心业务闭环", () => {
     expect(inventoryTool.rows.some((row: any) => row.material_name === raw.name && Number(row.balance) >= 500)).toBe(true);
   });
 
-  it("单位换算关系可停用", async () => {
+  it("单位换算关系可删除", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
     const agent = request.agent(app);
@@ -228,7 +257,7 @@ describe("富渔达核心业务闭环", () => {
     expect(conversions.some((row: any) => row.from_unit_id === kg.id && row.to_unit_id === liter.id)).toBe(false);
   });
 
-  it("到货入库可编辑并作废，采购到货状态与库存同步回滚", async () => {
+  it("到货入库可编辑并删除，采购到货状态与库存同步回滚", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
     const agent = request.agent(app);
@@ -246,6 +275,7 @@ describe("富渔达核心业务闭环", () => {
     await agent.delete(`/api/goods-receipts/${receipt.id}`).expect(200);
     order = (await agent.get("/api/purchase-orders").expect(200)).body.find((row: any) => row.id === po.id);
     expect(order.arrival_status).toBe("未到货");
+    expect((await agent.get("/api/goods-receipts").expect(200)).body.find((row: any) => row.id === receipt.id)).toBeUndefined();
     inventory = (await agent.get("/api/inventory").expect(200)).body.find((row: any) => row.batch_no === "TEST-GR-EDIT");
     expect(inventory).toBeUndefined();
   });
@@ -269,7 +299,7 @@ describe("富渔达核心业务闭环", () => {
     expect(order.total_amount).toBe("600.00");
   });
 
-  it("销售订单可编辑并在无关联业务时作废", async () => {
+  it("销售订单可编辑并在无关联业务时删除", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
     const agent = request.agent(app);
@@ -289,10 +319,10 @@ describe("富渔达核心业务闭环", () => {
     expect(order.total_amount).toBe("216.00");
     await agent.delete(`/api/sales-orders/${so.id}`).expect(200);
     order = (await agent.get("/api/sales-orders").expect(200)).body.find((row: any) => row.id === so.id);
-    expect(order.status).toBe("已取消");
+    expect(order).toBeUndefined();
   });
 
-  it("生产计划可编辑并在无批次时取消，销售生产状态同步重算", async () => {
+  it("生产计划可编辑并在无批次时删除，销售生产状态同步重算", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
     const agent = request.agent(app);
@@ -309,7 +339,7 @@ describe("富渔达核心业务闭环", () => {
     expect(updatedTask.plan_qty).toBe("35");
     await agent.delete(`/api/production-tasks/${task.id}`).expect(200);
     updatedTask = (await agent.get("/api/production-tasks").expect(200)).body.find((row: any) => row.id === task.id);
-    expect(updatedTask.status).toBe("已取消");
+    expect(updatedTask).toBeUndefined();
     const sale = (await agent.get("/api/sales-orders").expect(200)).body.find((row: any) => row.id === so.id);
     expect(sale.production_status).toBe("未安排");
   });
@@ -336,7 +366,7 @@ describe("富渔达核心业务闭环", () => {
     expect(batchRow.output_summary).toContain("菜籽油 25");
   });
 
-  it("生产批次可编辑并作废，原料出库与成品入库流水同步回滚", async () => {
+  it("生产批次可编辑并删除，原料出库与成品入库流水同步回滚", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
     const agent = request.agent(app);
@@ -357,12 +387,13 @@ describe("富渔达核心业务闭环", () => {
     expect(JSON.parse(listed.outputs_json)[0].material_id).toBe(wip.id);
     expect((await agent.get("/api/inventory").expect(200)).body.find((row: any) => row.material_id === wip.id)?.base_qty).toBe(90);
     await agent.delete(`/api/production-batches/${batch.id}`).expect(200);
+    expect((await agent.get("/api/production-batches").expect(200)).body.find((row: any) => row.id === batch.id)).toBeUndefined();
     expect((await agent.get("/api/inventory").expect(200)).body.find((row: any) => row.batch_no === "TEST-PB-OIL")).toBeUndefined();
     const updatedTask = (await agent.get("/api/production-tasks").expect(200)).body.find((row: any) => row.id === task.id);
     expect(updatedTask.status).toBe("进行中");
   });
 
-  it("销售交付可编辑并作废，库存与销售交付状态同步重算", async () => {
+  it("销售交付可编辑并删除，库存与销售交付状态同步重算", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
     const agent = request.agent(app);
@@ -385,6 +416,7 @@ describe("富渔达核心业务闭环", () => {
     await agent.delete(`/api/delivery-orders/${delivery.id}`).expect(200);
     order = (await agent.get("/api/sales-orders").expect(200)).body.find((row: any) => row.id === so.id);
     expect(order.delivery_status).toBe("未发货");
+    expect((await agent.get("/api/delivery-orders").expect(200)).body.find((row: any) => row.id === delivery.id)).toBeUndefined();
     inventory = (await agent.get("/api/inventory").expect(200)).body.find((row: any) => row.batch_no === "TEST-DO-OIL");
     expect(inventory.base_qty).toBe(100);
   });
@@ -410,7 +442,7 @@ describe("富渔达核心业务闭环", () => {
     expect(consistency.errors).toEqual([]);
   });
 
-  it("销售收款可编辑并作废，销售收款状态同步重算", async () => {
+  it("销售收款可编辑并删除，销售收款状态同步重算", async () => {
     const { buildApp } = await import("../src/server.js");
     const app = buildApp();
     const agent = request.agent(app);
@@ -427,6 +459,7 @@ describe("富渔达核心业务闭环", () => {
     await agent.delete(`/api/sales-receipts/${receipt.id}`).expect(200);
     order = (await agent.get("/api/sales-orders").expect(200)).body.find((row: any) => row.id === so.id);
     expect(order.receipt_status).toBe("未收款");
+    expect((await agent.get("/api/sales-receipts").expect(200)).body.find((row: any) => row.id === receipt.id)).toBeUndefined();
   });
 
   it("缺少单位换算时不阻断录入，按原数量进入基础账", async () => {
