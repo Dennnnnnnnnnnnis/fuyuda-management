@@ -333,7 +333,9 @@ function seed(db: Db) {
   const adminName = process.env.ADMIN_USERNAME ?? "admin";
   if (!db.prepare("SELECT id FROM users WHERE username=?").get(adminName)) {
     const initialPassword = process.env.ADMIN_INITIAL_PASSWORD;
-    if (!initialPassword) throw new Error("首次初始化必须设置 ADMIN_INITIAL_PASSWORD");
+    if (!initialPassword) {
+      throw new Error("首次初始化必须设置 ADMIN_INITIAL_PASSWORD。Render 部署时请在 Environment 中填写该变量；这是管理员初始密码，只在首次建库时使用。");
+    }
     db.prepare("INSERT INTO users VALUES (?,?,?,?,?,?)").run(id("usr"), adminName, bcrypt.hashSync(initialPassword, 12), 0, null, now());
   }
   const coreCategories = [

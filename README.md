@@ -29,6 +29,10 @@
 3. 构建或容器启动后，访问 `http://服务器:4100/api/health` 检查 API，访问 `http://服务器:4100/` 检查前端页面。
 4. 首次上线前执行 `npm run audit`，确认数据一致性错误 0。
 
+### Render 部署
+
+仓库已提供 `render.yaml`。在 Render 创建 Blueprint 或 Web Service 后，必须在 Environment 填写 `ADMIN_INITIAL_PASSWORD`；`JWT_SECRET` 可由 Blueprint 自动生成。SQLite 生产文件默认放在 `/var/data/fuyuda.sqlite`，需要绑定持久磁盘，避免重启后数据丢失。
+
 ## 初始账号
 
 账号名由 `ADMIN_USERNAME` 配置，默认 `admin`。初始密码必须通过 `ADMIN_INITIAL_PASSWORD` 配置，不在代码或文档中写入真实密码。首次种子初始化会对密码加盐哈希保存。

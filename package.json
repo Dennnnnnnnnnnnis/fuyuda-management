@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "description": "富渔达数字化管理系统",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "concurrently \"npm:dev:api\" \"npm:dev:web\"",
     "dev:api": "tsx watch apps/api/src/server.ts",

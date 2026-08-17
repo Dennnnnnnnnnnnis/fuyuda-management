@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: fuyuda-management
+    runtime: node
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    disk:
+      name: fuyuda-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        value: file:/var/data/fuyuda.sqlite
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_INITIAL_PASSWORD
+        sync: false
+      - key: SESSION_TTL_SECONDS
+        value: "28800"
+      - key: ALLOW_TEST_DATA_RESET
+        value: "false"
